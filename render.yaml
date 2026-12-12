@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: shop-bot
+    runtime: python
+    region: frankfurt
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.3
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: BACKUP_CHAT_ID
+        sync: false
+      - key: SHOP_NAME
+        value: Мой магазин
