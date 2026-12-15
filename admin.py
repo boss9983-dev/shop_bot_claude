@@ -1,18 +1,21 @@
 import asyncio
+import datetime as dt
+import io
 import json
 
 from aiogram import F, Router
-from aiogram.filters import Command, Filter
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
-from sqlalchemy import delete, func, select
+from aiogram.types import CallbackQuery, KeyboardButton, Message, ReplyKeyboardMarkup
+from sqlalchemy import and_, case, delete, func, select, update
 
-from common import (STATUS, edit_or_send, esc, ikb, make_backup, notify_subscribers, order_card,
-                    status_kb)
-from config import ADMIN_IDS, BACKUP_CHAT_ID, CURRENCY
-from db import (TEXT_TITLES, CartItem, Category, Order, OrderItem, Product, Relay, Session, User,
-                get_text, set_text)
+from common import (KIND_LABEL, OPEN, STATUS, backup_chat_id, deliver, edit_or_send, esc, extract,
+                    fmt_time, ikb, main_kb, make_backup, notify_subscribers, order_card,
+                    send_kind, status_kb)
+from config import ADMIN_IDS, CURRENCY, TZ_OFFSET
+from db import (TEXT_TITLES, CartItem, Category, ChatMsg, Order, OrderItem, Product, Session, User,
+                get_text, now, restore_all, set_text)
 
 router = Router()
 router.message.filter(F.from_user.id.in_(ADMIN_IDS))
@@ -49,6 +52,7 @@ class EditText(StatesGroup):
 
 def admin_kb():
     return ikb(
+        [("💬 Чаты", "ch:list:0")],
         [("➕ Товар", "adm:addp"), ("📂 Категории", "adm:cats")],
         [("📦 Товары", "adm:prods"), ("🧾 Заказы", "adm:orders")],
         [("📣 Рассылка", "adm:bc"), ("📊 Статистика", "adm:stats")],
@@ -72,31 +76,15 @@ async def cat_paths():
     return sorted([(c.id, path(c)) for c in cats], key=lambda x: x[1])
 
 
-# ---------- ответы клиентам (reply на сообщение бота) ----------
-class RelayReply(Filter):
-    async def __call__(self, m: Message):
-        if not m.reply_to_message:
-            return False
-        async with Session() as s:
-            r = await s.scalar(select(Relay).where(
-                Relay.admin_id == m.from_user.id, Relay.msg_id == m.reply_to_message.message_id))
-        return {"relay_uid": r.user_id} if r else False
-
-
-@router.message(RelayReply())
-async def relay_reply(m: Message, relay_uid: int):
-    try:
-        await m.bot.copy_message(relay_uid, m.chat.id, m.message_id,
-                                 reply_markup=ikb([("💬 Ответить продавцу", "chat")]))
-        await m.reply("✅ Отправлено клиенту")
-    except Exception:
-        await m.reply("⚠️ Не удалось отправить (клиент мог заблокировать бота)")
-
-
 # ---------- меню ----------
 @router.message(Command("admin"))
+@router.message(StateFilter("*"), F.text == "🔧 Админка")
 async def admin_cmd(m: Message, state: FSMContext):
+    was_chat = await state.get_state() == AdminChat.active.state
     await state.clear()
+    OPEN.pop(m.from_user.id, None)
+    if was_chat:
+        await m.answer("Вышли из чата", reply_markup=main_kb(True))
     await m.answer("🔧 <b>Админ-панель</b>", reply_markup=admin_kb())
 
 
@@ -229,7 +217,7 @@ async def addp_variants(m: Message, state: FSMContext):
     v = "" if m.text.strip() == "-" else m.text.strip()
     await state.update_data(variants=v)
     await state.set_state(AddP.photos)
-    await m.answer("Пришлите 2–4 фото по одному. Когда закончите — напишите «готово» (или «-» без фото).")
+    await m.answer("Пришлите до 10 фото по одному (чем больше, тем лучше выглядит карточка). Когда закончите — напишите «готово» (или «-» без фото).")
 
 
 async def finish_product(m: Message, state: FSMContext):
@@ -249,9 +237,9 @@ async def addp_photo(m: Message, state: FSMContext):
     d = await state.get_data()
     photos = d.get("photos", []) + [m.photo[-1].file_id]
     await state.update_data(photos=photos)
-    if len(photos) >= 4:
+    if len(photos) >= 10:
         return await finish_product(m, state)
-    await m.answer(f"Фото {len(photos)}/4 принято. Ещё фото или «готово».")
+    await m.answer(f"Фото {len(photos)}/10 принято. Ещё фото или «готово».")
 
 
 @router.message(AddP.photos, F.text)
@@ -285,6 +273,7 @@ async def show_product(msg, pid: int):
         [("✏️ Цена", f"adm:e:price:{pid}"), ("🏷 Старая цена", f"adm:e:old:{pid}")],
         [("📦 Остаток", f"adm:e:stock:{pid}"), ("🔀 Варианты", f"adm:e:variants:{pid}")],
         [("✏️ Название", f"adm:e:title:{pid}"), ("📝 Описание", f"adm:e:desc:{pid}")],
+        [("🖼 Фото", f"adm:ph:{pid}")],
         [("👁/🙈 Скрыть/показать", f"adm:hide:{pid}"), ("🗑 Удалить", f"adm:pdel:{pid}")],
         [("⬅️ К списку", "adm:prods")],
     ))
@@ -389,9 +378,11 @@ async def orders(c: CallbackQuery):
 async def order_open(c: CallbackQuery):
     oid = int(c.data.split(":")[2])
     text = await order_card(oid)
-    if not text:
+    async with Session() as s:
+        o = await s.get(Order, oid)
+    if not text or not o:
         return await c.answer("Не найден", show_alert=True)
-    await c.message.answer(text, reply_markup=status_kb(oid))
+    await c.message.answer(text, reply_markup=status_kb(oid, o.user_id))
     await c.answer()
 
 
@@ -419,7 +410,7 @@ async def set_status(c: CallbackQuery):
         uid = o.user_id
         await s.commit()
     text = await order_card(oid)
-    await edit_or_send(c.message, text, status_kb(oid))
+    await edit_or_send(c.message, text, status_kb(oid, uid))
     try:
         await c.bot.send_message(uid, f"📣 Статус вашего заказа #{oid}: <b>{STATUS[st]}</b>")
     except Exception:
@@ -468,37 +459,36 @@ async def bc_go(c: CallbackQuery, state: FSMContext):
 # ---------- статистика / бэкап ----------
 @router.callback_query(F.data == "adm:stats")
 async def stats(c: CallbackQuery):
+    tz = dt.timedelta(hours=TZ_OFFSET)
+    start_today = (now() + tz).replace(hour=0, minute=0, second=0, microsecond=0) - tz
     async with Session() as s:
         users = await s.scalar(select(func.count()).select_from(User))
         rows = (await s.execute(
             select(Order.status, func.count(), func.coalesce(func.sum(Order.total), 0)).group_by(Order.status)
         )).all()
         prods_n = await s.scalar(select(func.count()).select_from(Product))
-    lines = [f"📊 <b>Статистика</b>\n👥 Пользователей: {users}\n📦 Товаров: {prods_n}\n"]
+        t_n, t_sum = (await s.execute(
+            select(func.count(), func.coalesce(func.sum(Order.total), 0))
+            .where(Order.created >= start_today, Order.status != "canceled"))).one()
+        top = (await s.execute(
+            select(OrderItem.title, func.sum(OrderItem.qty)).join(Order, Order.id == OrderItem.order_id)
+            .where(Order.status != "canceled").group_by(OrderItem.title)
+            .order_by(func.sum(OrderItem.qty).desc()).limit(3))).all()
+        unread = await s.scalar(select(func.count()).select_from(ChatMsg).where(
+            ChatMsg.sender == "client", ChatMsg.seen.is_(False)))
+    lines = [f"📊 <b>Статистика</b>\n👥 Пользователей: {users}\n📦 Товаров: {prods_n}\n💬 Непрочитанных: {unread}\n",
+             f"📅 <b>Сегодня:</b> {t_n} зак. на {t_sum} {CURRENCY}\n", "<b>По статусам:</b>"]
     revenue = 0
     for st, cnt, total in rows:
         lines.append(f"{STATUS.get(st, st)}: {cnt} шт. на {total} {CURRENCY}")
         if st in ("paid", "done"):
             revenue += total
     lines.append(f"\n💰 Выручка (оплачено + выполнено): <b>{revenue} {CURRENCY}</b>")
+    if top:
+        lines.append("\n🏆 <b>Топ товаров:</b>\n" + "\n".join(f"{i}. {esc(t)} — {q} шт." for i, (t, q) in enumerate(top, 1)))
     await c.message.answer("\n".join(lines))
     await c.message.answer_document(await make_backup(), caption="Все данные (JSON)")
     await c.answer()
-
-
-@router.callback_query(F.data == "adm:backup")
-@router.message(Command("backup"))
-async def backup(event):
-    msg = event.message if isinstance(event, CallbackQuery) else event
-    doc = await make_backup()
-    await msg.answer_document(doc, caption="💾 Бэкап")
-    if BACKUP_CHAT_ID:
-        try:
-            await msg.bot.send_document(BACKUP_CHAT_ID, await make_backup(), caption="💾 Бэкап")
-        except Exception:
-            await msg.answer("⚠️ Не удалось отправить в канал: проверьте BACKUP_CHAT_ID и что бот — админ канала")
-    if isinstance(event, CallbackQuery):
-        await event.answer()
 
 
 # ---------- тексты ----------
@@ -525,3 +515,339 @@ async def text_save(m: Message, state: FSMContext):
     await set_text(d["key"], m.html_text)
     await state.clear()
     await m.answer("Сохранено ✅", reply_markup=admin_kb())
+
+
+# ======================= ЧАТЫ (как на Авито) =======================
+class AdminChat(StatesGroup):
+    active = State()
+
+
+class BackupSet(StatesGroup):
+    chan = State()
+
+
+class EditPhotos(StatesGroup):
+    active = State()
+
+
+CHAT_PAGE = 8
+
+
+def chat_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="⬅️ К списку чатов")], [KeyboardButton(text="🔧 Админка")]],
+        resize_keyboard=True,
+    )
+
+
+async def show_chats(msg: Message, page: int = 0, edit: bool = False):
+    async with Session() as s:
+        rows = (await s.execute(
+            select(
+                ChatMsg.user_id,
+                func.max(ChatMsg.id).label("last"),
+                func.sum(case((and_(ChatMsg.sender == "client", ChatMsg.seen.is_(False)), 1), else_=0)).label("unread"),
+            ).group_by(ChatMsg.user_id).order_by(func.max(ChatMsg.id).desc())
+        )).all()
+        total_unread = sum(int(r.unread or 0) for r in rows)
+        part = rows[page * CHAT_PAGE:(page + 1) * CHAT_PAGE]
+        btns = []
+        for r in part:
+            u = await s.get(User, r.user_id)
+            last = await s.get(ChatMsg, r.last)
+            name = (u.name if u and u.name else str(r.user_id))[:18]
+            prev = (KIND_LABEL.get(last.kind, "") + " " if last.kind != "text" else "") + (last.text or "")
+            prev = prev.replace("\n", " ")[:26]
+            if last.sender == "seller":
+                prev = "↩️ " + prev
+            unread = int(r.unread or 0)
+            label = f"{'🔴' if unread else '⚪'} {name} · {prev}" + (f" ({unread})" if unread else "")
+            btns.append([(label, f"ch:open:{r.user_id}")])
+    nav = []
+    if page > 0:
+        nav.append(("⬅️", f"ch:list:{page - 1}"))
+    nav.append(("🔄 Обновить", f"ch:list:{page}"))
+    if (page + 1) * CHAT_PAGE < len(rows):
+        nav.append(("➡️", f"ch:list:{page + 1}"))
+    kb = ikb(*btns, nav, [("⬅️ В админку", "adm:menu")])
+    text = (f"💬 <b>Чаты</b> · непрочитанных: <b>{total_unread}</b>\n🔴 — есть новые, ⚪ — всё прочитано"
+            if rows else "💬 <b>Чаты</b>\nПока пусто: чаты появятся, когда клиенты напишут или оформят заказ.")
+    if edit:
+        await edit_or_send(msg, text, kb)
+    else:
+        await msg.answer(text, reply_markup=kb)
+
+
+@router.message(StateFilter("*"), F.text == "💬 Чаты")
+async def chats_btn(m: Message, state: FSMContext):
+    was_chat = await state.get_state() == AdminChat.active.state
+    await state.clear()
+    OPEN.pop(m.from_user.id, None)
+    if was_chat:
+        await m.answer("↩️ Вышли из чата", reply_markup=main_kb(True))
+    await show_chats(m, 0)
+
+
+@router.message(AdminChat.active, F.text == "⬅️ К списку чатов")
+async def chat_exit(m: Message, state: FSMContext):
+    await state.clear()
+    OPEN.pop(m.from_user.id, None)
+    await m.answer("↩️ Вышли из чата", reply_markup=main_kb(True))
+    await show_chats(m, 0)
+
+
+@router.callback_query(F.data.startswith("ch:list:"))
+async def ch_list(c: CallbackQuery, state: FSMContext):
+    if await state.get_state() == AdminChat.active.state:
+        await state.clear()
+        OPEN.pop(c.from_user.id, None)
+        await c.message.answer("↩️ Вышли из чата", reply_markup=main_kb(True))
+    await show_chats(c.message, int(c.data.split(":")[2]), edit=True)
+    await c.answer()
+
+
+async def open_chat(msg: Message, admin_id: int, uid: int, hint: bool):
+    async with Session() as s:
+        u = await s.get(User, uid)
+        msgs = list(reversed((await s.scalars(
+            select(ChatMsg).where(ChatMsg.user_id == uid).order_by(ChatMsg.id.desc()).limit(12)
+        )).all()))
+        n_orders, orders_sum = (await s.execute(
+            select(func.count(), func.coalesce(func.sum(Order.total), 0))
+            .where(Order.user_id == uid, Order.status != "canceled")
+        )).one()
+        unread_media = [x for x in msgs if x.sender == "client" and not x.seen and x.kind != "text"]
+        await s.execute(update(ChatMsg).where(
+            ChatMsg.user_id == uid, ChatMsg.sender == "client", ChatMsg.seen.is_(False)).values(seen=True))
+        await s.commit()
+    name = esc(u.name) if u and u.name else str(uid)
+    tag = f" @{esc(u.username)}" if u and u.username else ""
+    head = f"💬 <b>{name}</b>{tag}\n🧾 Заказов: {n_orders} на {orders_sum} {CURRENCY}\n──────────────"
+    lines = []
+    for x in msgs:
+        icon = {"client": "👤", "seller": "🧑‍💼", "system": "⚙️"}.get(x.sender, "•")
+        who = " (админ)" if x.sender == "seller" and x.admin_id != admin_id else ""
+        body = esc((x.text or "")[:250])
+        if x.kind != "text":
+            body = KIND_LABEL.get(x.kind, "📎") + (f" {body}" if body else "")
+        lines.append(f"{icon}{who} <i>{fmt_time(x.created)}</i>  {body}")
+    text = head + "\n" + ("\n".join(lines) if lines else "Сообщений пока нет")
+    await msg.answer(text, reply_markup=ikb([("🧾 Заказы клиента", f"ch:orders:{uid}"),
+                                            ("🔄 Обновить", f"ch:open:{uid}")]))
+    for x in unread_media:  # непрочитанные вложения показываем сами
+        try:
+            await send_kind(msg.bot, admin_id, x.kind, x.file_id, f"👤 {name} · {fmt_time(x.created)}\n{esc(x.text)}")
+        except Exception:
+            pass
+    if hint:
+        await msg.answer("✍️ Вы в чате. Всё, что напишете (текст, фото, голосовое), уйдёт клиенту. "
+                         "Выйти — кнопка внизу.", reply_markup=chat_kb())
+
+
+@router.callback_query(F.data.startswith("ch:open:"))
+async def ch_open(c: CallbackQuery, state: FSMContext):
+    uid = int(c.data.split(":")[2])
+    data = await state.get_data()
+    refresh = await state.get_state() == AdminChat.active.state and data.get("uid") == uid
+    await state.set_state(AdminChat.active)
+    await state.update_data(uid=uid)
+    OPEN[c.from_user.id] = uid
+    await open_chat(c.message, c.from_user.id, uid, hint=not refresh)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("ch:orders:"))
+async def ch_orders(c: CallbackQuery):
+    uid = int(c.data.split(":")[2])
+    async with Session() as s:
+        orders_ = (await s.scalars(
+            select(Order).where(Order.user_id == uid).order_by(Order.id.desc()).limit(5))).all()
+    if not orders_:
+        return await c.answer("У клиента пока нет заказов", show_alert=True)
+    for o in orders_:
+        await c.message.answer(await order_card(o.id), reply_markup=status_kb(o.id))
+    await c.answer()
+
+
+@router.message(AdminChat.active, lambda m: not (m.text and m.text.startswith("/")))
+async def chat_send(m: Message, state: FSMContext):
+    uid = (await state.get_data()).get("uid")
+    if not uid:
+        return
+    OPEN[m.from_user.id] = uid  # на случай перезапуска сервера
+    kind, text, fid = extract(m)
+    try:
+        await deliver(m.bot, uid, "💬 <b>Продавец:</b>", kind, text, fid,
+                      kb=ikb([("✍️ Ответить", "chat")]))
+    except Exception:
+        return await m.reply("⚠️ Не доставлено (клиент мог заблокировать бота)")
+    async with Session() as s:
+        s.add(ChatMsg(user_id=uid, sender="seller", admin_id=m.from_user.id, kind=kind, text=text,
+                      file_id=fid, seen=True))
+        await s.commit()
+    try:
+        from aiogram.types import ReactionTypeEmoji
+        await m.react([ReactionTypeEmoji(emoji="👍")])
+    except Exception:
+        pass
+
+
+# ======================= ФОТО ТОВАРА =======================
+@router.callback_query(F.data.startswith("adm:ph:"))
+async def ph_start(c: CallbackQuery, state: FSMContext):
+    await state.set_state(EditPhotos.active)
+    await state.update_data(pid=int(c.data.split(":")[2]), photos=[])
+    await c.message.answer("Пришлите новые фото по одному (до 10): они ЗАМЕНЯТ старые.\n"
+                           "«готово» — сохранить, «-» — удалить все фото, «отмена» — выйти без изменений.")
+    await c.answer()
+
+
+async def ph_save(m: Message, state: FSMContext):
+    d = await state.get_data()
+    async with Session() as s:
+        p = await s.get(Product, d["pid"])
+        if p:
+            p.photos = json.dumps(d.get("photos", []))
+            await s.commit()
+    await state.clear()
+    await m.answer("Фото сохранены ✅")
+    await show_product(m, d["pid"])
+
+
+@router.message(EditPhotos.active, F.photo)
+async def ph_add(m: Message, state: FSMContext):
+    d = await state.get_data()
+    photos = d.get("photos", []) + [m.photo[-1].file_id]
+    await state.update_data(photos=photos)
+    if len(photos) >= 10:
+        return await ph_save(m, state)
+    await m.answer(f"Фото {len(photos)}/10 принято. Ещё или «готово».")
+
+
+@router.message(EditPhotos.active, F.text)
+async def ph_text(m: Message, state: FSMContext):
+    t = m.text.strip().lower().lstrip("/")
+    d = await state.get_data()
+    if t == "отмена":
+        await state.clear()
+        return await show_product(m, d["pid"])
+    if t == "-" or (t == "готово" and d.get("photos")):
+        return await ph_save(m, state)
+    await m.answer("Пришлите фото или напишите «готово» / «-» / «отмена».")
+
+
+# ======================= БЭКАП =======================
+async def do_backup(msg: Message):
+    await msg.answer_document(await make_backup(), caption="💾 Бэкап")
+    cid = await backup_chat_id()
+    if cid:
+        try:
+            await msg.bot.send_document(cid, await make_backup(), caption="💾 Бэкап")
+            await msg.answer("✅ Копия отправлена и в закрытый канал")
+        except Exception:
+            await msg.answer("⚠️ В канал отправить не удалось: проверьте, что бот добавлен админом канала")
+
+
+@router.callback_query(F.data == "adm:backup")
+async def backup_menu(c: CallbackQuery):
+    cid = await backup_chat_id()
+    status = f"✅ подключён (<code>{cid}</code>)" if cid else "❌ не подключён"
+    await edit_or_send(
+        c.message,
+        f"💾 <b>Бэкап</b>\nЗакрытый канал: {status}\nАвто-копия уходит в канал раз в сутки. "
+        f"Скачать вручную можно в любой момент.",
+        ikb([("📥 Сделать бэкап сейчас", "adm:bk:now")],
+            [("📡 Привязать / сменить канал", "adm:bk:set")],
+            [("♻️ Восстановить из файла", "adm:restore")],
+            [("⬅️ Назад", "adm:menu")]),
+    )
+    await c.answer()
+
+
+@router.callback_query(F.data == "adm:bk:now")
+async def backup_now(c: CallbackQuery):
+    await do_backup(c.message)
+    await c.answer()
+
+
+@router.message(Command("backup"))
+async def backup_cmd(m: Message):
+    await do_backup(m)
+
+
+@router.callback_query(F.data == "adm:bk:set")
+async def backup_set(c: CallbackQuery, state: FSMContext):
+    await state.set_state(BackupSet.chan)
+    await c.message.answer(
+        "Как привязать закрытый канал:\n"
+        "1) Создайте канал (тип «Частный») и добавьте этого бота в администраторы с правом публиковать.\n"
+        "2) Напишите в канале любое сообщение.\n"
+        "3) Перешлите это сообщение сюда (или пришлите ID канала вида -100…).\n\nОтмена: /admin")
+    await c.answer()
+
+
+@router.message(BackupSet.chan)
+async def backup_set_chan(m: Message, state: FSMContext):
+    cid = None
+    origin = getattr(m, "forward_origin", None)
+    if origin is not None and getattr(origin, "chat", None) is not None:
+        cid = origin.chat.id
+    elif m.text and m.text.strip().lstrip("-").isdigit():
+        cid = int(m.text.strip())
+    if cid is None:
+        return await m.answer("Не вижу канал. Перешлите сообщение из канала или пришлите его ID.")
+    try:
+        await m.bot.send_message(cid, "✅ Канал подключён: сюда будут приходить бэкапы магазина")
+    except Exception:
+        return await m.answer("⚠️ Не смог написать в канал. Добавьте бота админом канала и попробуйте снова.")
+    await set_text("backup_chat", str(cid))
+    await state.clear()
+    await m.answer("Готово ✅ Отправляю первую копию.", reply_markup=main_kb(True))
+    await do_backup(m)
+
+
+# ======================= ВОССТАНОВЛЕНИЕ =======================
+class Restore(StatesGroup):
+    file = State()
+
+
+async def load_backup(bot, file_id: str) -> dict:
+    f = await bot.get_file(file_id)
+    buf = io.BytesIO()
+    await bot.download_file(f.file_path, buf)
+    return json.loads(buf.getvalue().decode("utf-8"))
+
+
+@router.callback_query(F.data == "adm:restore")
+async def restore_start(c: CallbackQuery, state: FSMContext):
+    await state.set_state(Restore.file)
+    await c.message.answer(
+        "♻️ <b>Восстановление из бэкапа</b>\nПришлите файл <code>backup_….json</code> (его бот присылал в разделе «Бэкап»).\n"
+        "⚠️ Все текущие данные магазина будут ЗАМЕНЕНЫ данными из файла. Отмена: /admin")
+    await c.answer()
+
+
+@router.message(Restore.file, F.document)
+async def restore_file(m: Message, state: FSMContext):
+    try:
+        data = await load_backup(m.bot, m.document.file_id)
+        assert isinstance(data, dict) and "products" in data and "categories" in data
+    except Exception:
+        return await m.answer("Это не похоже на файл бэкапа магазина. Пришлите другой или /admin для отмены.")
+    await state.update_data(file_id=m.document.file_id)
+    summary = ", ".join(f"{k}: {len(v)}" for k, v in data.items() if v)
+    await m.answer(f"В файле: {summary}\n\nЗаменить текущие данные?",
+                   reply_markup=ikb([("✅ Да, восстановить", "adm:rs:go"), ("❌ Отмена", "adm:menu")]))
+
+
+@router.callback_query(Restore.file, F.data == "adm:rs:go")
+async def restore_go(c: CallbackQuery, state: FSMContext):
+    d = await state.get_data()
+    await state.clear()
+    try:
+        counts = await restore_all(await load_backup(c.bot, d["file_id"]))
+    except Exception as e:
+        return await c.message.answer(f"⚠️ Не удалось восстановить: {esc(str(e))[:200]}")
+    await c.message.answer("✅ Восстановлено: " + ", ".join(f"{k} {v}" for k, v in counts.items() if v),
+                           reply_markup=admin_kb())
+    await c.answer()

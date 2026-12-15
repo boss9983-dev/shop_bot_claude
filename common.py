@@ -8,8 +8,8 @@ from aiogram.types import (BufferedInputFile, InlineKeyboardButton, InlineKeyboa
 from aiogram.exceptions import TelegramBadRequest
 from sqlalchemy import delete, select
 
-from config import CURRENCY
-from db import Notify, Order, OrderItem, Product, Session, dump_all
+from config import BACKUP_CHAT_ID, CURRENCY, TZ_OFFSET
+from db import Notify, Order, OrderItem, Product, Session, dump_all, get_text
 
 STATUS = {
     "new": "🆕 Новый",
@@ -31,15 +31,15 @@ def ikb(*rows) -> InlineKeyboardMarkup:
     )
 
 
-def main_kb() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="🛍 Каталог"), KeyboardButton(text="🛒 Корзина")],
-            [KeyboardButton(text="📦 Мои заказы"), KeyboardButton(text="ℹ️ О магазине")],
-            [KeyboardButton(text="💬 Связь с продавцом")],
-        ],
-        resize_keyboard=True,
-    )
+def main_kb(admin: bool = False) -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton(text="🛍 Каталог"), KeyboardButton(text="🛒 Корзина")],
+        [KeyboardButton(text="📦 Мои заказы"), KeyboardButton(text="ℹ️ О магазине")],
+        [KeyboardButton(text="💬 Связь с продавцом")],
+    ]
+    if admin:
+        rows.append([KeyboardButton(text="💬 Чаты"), KeyboardButton(text="🔧 Админка")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
 def cancel_kb(text: str = "❌ Отменить оформление") -> ReplyKeyboardMarkup:
@@ -57,11 +57,14 @@ async def edit_or_send(msg, text: str, kb=None) -> None:
         await msg.answer(text, reply_markup=kb)
 
 
-def status_kb(oid: int) -> InlineKeyboardMarkup:
-    return ikb(
+def status_kb(oid: int, uid: int | None = None) -> InlineKeyboardMarkup:
+    rows = [
         [("👍 Принят", f"st:{oid}:accepted"), ("💰 Оплачен", f"st:{oid}:paid")],
         [("✅ Выполнен", f"st:{oid}:done"), ("❌ Отменить", f"st:{oid}:canceled")],
-    )
+    ]
+    if uid:
+        rows.append([("💬 Чат с клиентом", f"ch:open:{uid}")])
+    return ikb(*rows)
 
 
 async def order_card(oid: int):
@@ -112,3 +115,61 @@ async def make_backup() -> BufferedInputFile:
     raw = json.dumps(data, ensure_ascii=False, indent=2, default=str).encode()
     name = f"backup_{dt.datetime.now().strftime('%Y-%m-%d_%H%M')}.json"
     return BufferedInputFile(raw, filename=name)
+
+
+# ---------- чаты ----------
+# админ -> id клиента, чей чат у него сейчас открыт (чтобы показывать сообщения «вживую»)
+OPEN: dict[int, int] = {}
+
+KIND_LABEL = {
+    "photo": "📷 Фото", "video": "🎥 Видео", "document": "📎 Файл", "voice": "🎤 Голосовое",
+    "audio": "🎵 Аудио", "video_note": "⚪ Видеосообщение", "animation": "GIF",
+    "sticker": "Стикер", "other": "📎 Вложение",
+}
+CAPTION_KINDS = {"photo", "video", "document", "voice", "audio", "animation"}
+
+
+def fmt_time(t: dt.datetime) -> str:
+    return (t + dt.timedelta(hours=TZ_OFFSET)).strftime("%d.%m %H:%M")
+
+
+def extract(m):
+    """(вид, текст, file_id) из сообщения любого типа."""
+    text = m.text or m.caption or ""
+    if m.photo:
+        return "photo", text, m.photo[-1].file_id
+    for kind in ("video", "document", "voice", "audio", "video_note", "animation", "sticker"):
+        obj = getattr(m, kind, None)
+        if obj:
+            return kind, text, obj.file_id
+    if m.text:
+        return "text", text, None
+    return "other", text, None
+
+
+async def send_kind(bot: Bot, chat_id: int, kind: str, file_id: str, caption: str | None = None,
+                    reply_markup=None):
+    kw = {}
+    if caption and kind in CAPTION_KINDS:
+        kw["caption"] = caption
+    if reply_markup:
+        kw["reply_markup"] = reply_markup
+    return await getattr(bot, f"send_{kind}")(chat_id, file_id, **kw)
+
+
+async def deliver(bot: Bot, to: int, label: str, kind: str, text: str, file_id, kb=None):
+    """Отправить сообщение собеседнику с подписью (label — HTML)."""
+    if kind == "text":
+        return await bot.send_message(to, f"{label}\n{esc(text)}", reply_markup=kb)
+    if kind in CAPTION_KINDS and file_id:
+        cap = f"{label}\n{esc(text)}" if text else label
+        return await send_kind(bot, to, kind, file_id, cap, kb)
+    if file_id:
+        await bot.send_message(to, label)
+        return await send_kind(bot, to, kind, file_id, None, kb)
+    return await bot.send_message(to, f"{label}\n(это вложение не поддерживается)", reply_markup=kb)
+
+
+async def backup_chat_id() -> int:
+    v = (await get_text("backup_chat")).strip()
+    return int(v) if v.lstrip("-").isdigit() else BACKUP_CHAT_ID

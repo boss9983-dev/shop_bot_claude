@@ -7,6 +7,9 @@ def _db_url(u: str) -> str:
     elif u.startswith("postgresql://"):
         u = "postgresql+asyncpg://" + u[len("postgresql://"):]
     u = u.replace("sslmode=", "ssl=")
+    if u.startswith("postgresql+asyncpg://"):
+        if "prepared_statement_cache_size=" not in u:
+            u += ("&" if "?" in u else "?") + "prepared_statement_cache_size=0"
     u = u.replace("&channel_binding=require", "").replace("channel_binding=require&", "")
     return u
 
@@ -20,3 +23,4 @@ BACKUP_CHAT_ID = int(os.getenv("BACKUP_CHAT_ID") or 0)
 PORT = int(os.getenv("PORT", "8080"))
 SHOP_NAME = os.getenv("SHOP_NAME", "Мой магазин")
 CURRENCY = "₽"
+TZ_OFFSET = int(os.getenv("TZ_OFFSET", "3"))  # часовой пояс для времени в чатах (3 = Москва)
